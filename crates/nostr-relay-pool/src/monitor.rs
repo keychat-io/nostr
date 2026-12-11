@@ -4,7 +4,12 @@
 
 //! Monitor
 
-use nostr::RelayUrl;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
+use nostr::{RelayUrl, Url};
 use tokio::sync::broadcast::{self, Receiver, Sender};
 
 use crate::relay::RelayStatus;
@@ -21,10 +26,43 @@ pub enum MonitorNotification {
     },
 }
 
+/// A rejection at an existing Relay input validation boundary.
+///
+/// These values are observations only. They must not be used for event
+/// authorization, processing ownership or replay deduplication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiveRejectionReason {
+    /// An event failed ID or signature verification.
+    InvalidEvent,
+    /// A parsed event exceeded the configured size limit.
+    OversizedEvent,
+    /// A parsed event exceeded the configured tag limit.
+    TooManyTags,
+    /// A message exceeded the configured frame limit before decoding it.
+    OversizedFrame,
+    /// A Relay message could not be decoded or was an unsupported binary frame.
+    InvalidFrame,
+}
+
+/// A minimal observation of rejected input, containing neither the incoming
+/// bytes nor any unverified sender or claimed Event ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiveRejectionObservation {
+    /// Host-only Relay label; paths, queries and credentials are excluded.
+    pub relay_host: String,
+    /// Rejection at the actual validation point.
+    pub reason: ReceiveRejectionReason,
+    /// Local SHA-256 of a parsed rejected event's normalized JSON. A frame
+    /// rejected before an identifiable event is available has no fingerprint.
+    pub fingerprint: Option<[u8; 32]>,
+}
+
 /// Relay monitor
 #[derive(Debug, Clone)]
 pub struct Monitor {
     channel: Sender<MonitorNotification>,
+    receive_rejections: Sender<ReceiveRejectionObservation>,
+    receive_gate: Option<Arc<AtomicBool>>,
 }
 
 impl Monitor {
@@ -33,8 +71,29 @@ impl Monitor {
     /// For more details, check [`broadcast::channel`].
     pub fn new(channel_size: usize) -> Self {
         let (tx, ..) = broadcast::channel(channel_size);
+        let (receive_rejections, ..) = broadcast::channel(channel_size);
 
-        Self { channel: tx }
+        Self {
+            channel: tx,
+            receive_rejections,
+            receive_gate: None,
+        }
+    }
+
+    /// Share an application-owned synchronous gate for subscription requests.
+    pub fn with_receive_gate(mut self, gate: Arc<AtomicBool>) -> Self {
+        self.receive_gate = Some(gate);
+        self
+    }
+
+    pub(crate) fn receive_paused(&self) -> bool {
+        self.receive_gate
+            .as_ref()
+            .is_some_and(|gate| gate.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn has_receive_gate(&self) -> bool {
+        self.receive_gate.is_some()
     }
 
     /// Subscribe to monitor notifications
@@ -43,6 +102,33 @@ impl Monitor {
     #[inline]
     pub fn subscribe(&self) -> Receiver<MonitorNotification> {
         self.channel.subscribe()
+    }
+
+    /// Subscribe to receive-rejection observations. This independent bounded
+    /// channel protects connection-status notifications from rejected traffic.
+    /// Subscribe before opening business subscriptions. Lagged receivers know
+    /// observations were lost; there is no implicit replay of missed entries.
+    pub fn subscribe_receive_rejections(&self) -> Receiver<ReceiveRejectionObservation> {
+        self.receive_rejections.subscribe()
+    }
+
+    pub(crate) fn notify_receive_rejection(
+        &self,
+        relay_url: &RelayUrl,
+        reason: ReceiveRejectionReason,
+        fingerprint: Option<[u8; 32]>,
+    ) {
+        let url: &Url = relay_url.into();
+        let relay_host = url
+            .host_str()
+            .filter(|host| host.len() <= 253)
+            .unwrap_or("invalid")
+            .to_owned();
+        let _ = self.receive_rejections.send(ReceiveRejectionObservation {
+            relay_host,
+            reason,
+            fingerprint,
+        });
     }
 
     #[inline]

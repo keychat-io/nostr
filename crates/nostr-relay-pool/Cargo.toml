@@ -22,13 +22,15 @@ atomic-destructor.workspace = true
 hex = { workspace = true, features = ["std"] }
 lru.workspace = true
 negentropy = { workspace = true, features = ["std"] }
-nostr = { workspace = true, features = ["std"] }
-nostr-database.workspace = true
+# This fork replaces only relay-pool in downstream Cargo graphs. Keep the
+# published protocol/database crate types identical to the registry SDK.
+nostr = { version = "0.44", default-features = false, features = ["std"] }
+nostr-database = { version = "0.44", default-features = false }
 tokio = { workspace = true, features = ["macros", "sync"] }
 tracing.workspace = true
 
 [dev-dependencies]
-nostr-relay-builder.workspace = true
+nostr-relay-builder = { version = "0.44", default-features = false }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 

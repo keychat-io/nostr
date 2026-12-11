@@ -593,20 +593,7 @@ impl Relay {
         id: SubscriptionId,
         filters: Vec<Filter>,
     ) -> Result<(), Error> {
-        // Compose REQ message
-        let msg: ClientMessage = ClientMessage::Req {
-            subscription_id: Cow::Borrowed(&id),
-            filters: filters.iter().map(Cow::Borrowed).collect(),
-        };
-
-        // Send REQ message
-        self.inner.send_msg(msg)?;
-
-        // No auto-close subscription: update subscription filter
-        self.inner.update_subscription(id, filters, true).await;
-
-        // Return
-        Ok(())
+        self.inner.subscribe_long_lived(id, filters).await
     }
 
     /// Unsubscribe

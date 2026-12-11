@@ -33,13 +33,18 @@ use super::{
     Error, Reconciliation, RelayNotification, RelayStatus, SubscriptionActivity,
     SubscriptionAutoClosedReason,
 };
+use crate::monitor::ReceiveRejectionReason;
 use crate::policy::AdmitStatus;
 use crate::pool::RelayPoolNotification;
 use crate::relay::status::AtomicRelayStatus;
 use crate::shared::SharedState;
 use crate::transport::websocket::{WebSocketSink, WebSocketStream};
 
-type ClientMessageJson = String;
+#[derive(Debug)]
+struct ClientMessageJson {
+    text: String,
+    request_id: Option<SubscriptionId>,
+}
 
 // Skip NIP-50 matches since they may create issues and ban non-malicious relays.
 const MATCH_EVENT_OPTS: MatchEventOptions = MatchEventOptions::new().nip50(false);
@@ -82,7 +87,21 @@ impl RelayChannels {
 
     pub fn send_client_msgs(&self, msgs: Vec<ClientMessage>) -> Result<(), Error> {
         // Serialize messages to JSON
-        let msgs: Vec<ClientMessageJson> = msgs.into_iter().map(|msg| msg.as_json()).collect();
+        let msgs: Vec<ClientMessageJson> = msgs
+            .into_iter()
+            .map(|msg| {
+                let request_id = match &msg {
+                    ClientMessage::Req {
+                        subscription_id, ..
+                    } => Some(subscription_id.as_ref().clone()),
+                    _ => None,
+                };
+                ClientMessageJson {
+                    text: msg.as_json(),
+                    request_id,
+                }
+            })
+            .collect();
 
         // Send
         self.nostr
@@ -334,6 +353,26 @@ impl InnerRelay {
         if update_subscribed_at {
             data.subscribed_at = Timestamp::now();
         }
+    }
+
+    /// Register and queue a long-lived request under the same SDK subscription
+    /// map lock used by unsubscribe. Cancellation cannot insert a subscription
+    /// after a successful concurrent CLOSE.
+    pub(crate) async fn subscribe_long_lived(
+        &self,
+        id: SubscriptionId,
+        filters: Vec<Filter>,
+    ) -> Result<(), Error> {
+        let mut subscriptions = self.atomic.subscriptions.write().await;
+        let msg = ClientMessage::Req {
+            subscription_id: Cow::Borrowed(&id),
+            filters: filters.iter().map(Cow::Borrowed).collect(),
+        };
+        self.send_msg(msg)?;
+        let data = subscriptions.entry(id).or_default();
+        data.filters = filters;
+        data.subscribed_at = Timestamp::now();
+        Ok(())
     }
 
     /// Mark subscription as closed
@@ -805,10 +844,30 @@ impl InnerRelay {
                 // Nostr channel receiver
                 Some(msgs) = rx_nostr.recv() => {
                     // Compose WebSocket text messages
-                    let msgs: Vec<Message> = msgs
-                        .into_iter()
-                        .map(Message::Text)
-                        .collect();
+                    let mut accepted = Vec::with_capacity(msgs.len());
+                    for msg in msgs {
+                        if let Some(id) = msg.request_id.as_ref() {
+                            if let Some(monitor) = &self.state.monitor {
+                                if monitor.receive_paused() {
+                                    continue;
+                                }
+                                // A cancelled managed request cannot be sent
+                                // from a previous physical session after CLOSE.
+                                if monitor.has_receive_gate() && !self.atomic.subscriptions.read().await.contains_key(id) {
+                                    continue;
+                                }
+                                // Recheck after the subscription lookup yielded.
+                                if monitor.receive_paused() {
+                                    continue;
+                                }
+                            }
+                        }
+                        accepted.push(Message::Text(msg.text));
+                    }
+                    let msgs = accepted;
+                    if msgs.is_empty() {
+                        continue;
+                    }
 
                     // Calculate messages size
                     let size: usize = msgs.iter().map(|msg| msg.len()).sum();
@@ -876,7 +935,8 @@ impl InnerRelay {
             match msg? {
                 Message::Text(json) => self.handle_relay_message(&json, &ingester_tx).await,
                 Message::Binary(_) => {
-                    tracing::warn!(url = %self.url, "Binary messages aren't supported.");
+                    self.notify_receive_rejection(ReceiveRejectionReason::InvalidFrame, None);
+                    tracing::warn!("Binary Relay messages aren't supported.");
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 Message::Pong(bytes) => {
@@ -1061,12 +1121,23 @@ impl InnerRelay {
                 self.send_notification(RelayNotification::Message { message }, true);
             }
             Ok(None) => (),
-            Err(e) => tracing::error!(
-                url = %self.url,
-                msg = %msg,
-                error = %e,
-                "Impossible to handle relay message."
-            ),
+            // In particular, decoder errors can include incoming text. Do not
+            // log either raw frames or free-form input-dependent diagnostics.
+            Err(_) => tracing::error!("Impossible to handle relay message."),
+        }
+    }
+
+    fn notify_receive_rejection(
+        &self,
+        reason: ReceiveRejectionReason,
+        normalized_event_json: Option<&str>,
+    ) {
+        use nostr::hashes::{sha256, Hash};
+
+        if let Some(monitor) = &self.state.monitor {
+            let fingerprint = normalized_event_json
+                .map(|json| sha256::Hash::hash(json.as_bytes()).to_byte_array());
+            monitor.notify_receive_rejection(&self.url, reason, fingerprint);
         }
     }
 
@@ -1080,7 +1151,7 @@ impl InnerRelay {
         // Get message size
         let size: usize = msg.len();
 
-        tracing::debug!("Received '{msg}' from '{}' (size: {size} bytes)", self.url);
+        tracing::debug!("Received Relay message (size: {size} bytes)");
 
         // Update bytes received
         self.stats.add_bytes_received(size);
@@ -1089,12 +1160,20 @@ impl InnerRelay {
         if let Some(max_size) = self.opts.limits.messages.max_size {
             let max_size: usize = max_size as usize;
             if size > max_size {
+                self.notify_receive_rejection(ReceiveRejectionReason::OversizedFrame, None);
                 return Err(Error::RelayMessageTooLarge { size, max_size });
             }
         }
 
         // Handle msg
-        match RelayMessage::from_json(msg)? {
+        let message = match RelayMessage::from_json(msg) {
+            Ok(message) => message,
+            Err(error) => {
+                self.notify_receive_rejection(ReceiveRejectionReason::InvalidFrame, None);
+                return Err(error.into());
+            }
+        };
+        match message {
             RelayMessage::Event {
                 subscription_id,
                 event,
@@ -1113,9 +1192,14 @@ impl InnerRelay {
     ) -> Result<Option<RelayMessage<'static>>, Error> {
         // Check event size
         if let Some(max_size) = self.opts.limits.events.get_max_size(&event.kind) {
-            let size: usize = event.as_json().len();
+            let normalized_event_json = event.as_json();
+            let size: usize = normalized_event_json.len();
             let max_size: usize = max_size as usize;
             if size > max_size {
+                self.notify_receive_rejection(
+                    ReceiveRejectionReason::OversizedEvent,
+                    Some(&normalized_event_json),
+                );
                 return Err(Error::EventTooLarge { size, max_size });
             }
         }
@@ -1125,6 +1209,10 @@ impl InnerRelay {
             let size: usize = event.tags.len();
             let max_num_tags: usize = max_num_tags as usize;
             if size > max_num_tags {
+                self.notify_receive_rejection(
+                    ReceiveRejectionReason::TooManyTags,
+                    Some(&event.as_json()),
+                );
                 return Err(Error::TooManyTags {
                     size,
                     max_size: max_num_tags,
@@ -1195,7 +1283,13 @@ impl InnerRelay {
         }
 
         // Policies may make security-sensitive decisions from event identity and content.
-        self.state.verify_and_cache(&event).await?;
+        if let Err(error) = self.state.verify_and_cache(&event).await {
+            self.notify_receive_rejection(
+                ReceiveRejectionReason::InvalidEvent,
+                Some(&event.as_json()),
+            );
+            return Err(error.into());
+        }
 
         // Check event admission policy
         if let Some(policy) = &self.state.admit_policy {
@@ -1305,6 +1399,19 @@ impl InnerRelay {
         // If it can't write, check if there are "write" messages
         if !self.flags.can_write() && msgs.iter().any(|msg| msg.is_event()) {
             return Err(Error::WriteDisabled);
+        }
+
+        // The storage owner may pause receive while a prior App plan or
+        // SDK reconnect still holds a subscription. This covers every REQ
+        // admission, including authentication and automatic resubscribe.
+        if self
+            .state
+            .monitor
+            .as_ref()
+            .is_some_and(|m| m.receive_paused())
+            && msgs.iter().any(ClientMessage::is_req)
+        {
+            return Err(Error::ReadDisabled);
         }
 
         // If it can't read, check if there are "read" messages
